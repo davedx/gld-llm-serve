@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gld-serve"
+version = "0.1.0"
+description = "Lightweight, high-throughput single-box inference server for GLD-LLM (Apple Silicon MLX/Metal now, NVIDIA CUDA-ready)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.6",
+    "tokenizers>=0.22",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx==0.32.5; sys_platform == 'darwin'",
+]
+cuda = []
+
+[project.scripts]
+gld-serve = "gld_serve.cli:main"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["gld_serve"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = [".venv", ".uv_cache", "bundles"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F811", "F841", "B006", "B008", "B018"]
+
+[tool.uv]
+cache-dir = "/Volumes/ExternalSSD/gld-serve/.uv_cache"

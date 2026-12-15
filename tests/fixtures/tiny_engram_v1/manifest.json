@@ -1,0 +1,78 @@
+{
+  "gld_format_version": 1,
+  "name": "tiny-gld-engram-parity",
+  "source_step": 1234,
+  "dtype": "float32",
+  "weight_packing": "qkvg_gateup_v1",
+  "model": {
+    "vocab_size": 254,
+    "n_layers": 4,
+    "d_model": 64,
+    "n_heads": 4,
+    "n_kv_heads": 2,
+    "head_dim": 16,
+    "ffn": 128,
+    "rope_theta": 100000.0,
+    "rope_frac": 1.0,
+    "rope_traditional": false,
+    "nope_every": 2,
+    "norm_eps": 1e-06,
+    "attn_gate": "elementwise",
+    "value_residual": true,
+    "canon_kernel": 4,
+    "tie_embeddings": false,
+    "max_context": 128
+  },
+  "engram": {
+    "enabled": true,
+    "after_layer": 1,
+    "n_slots": 128,
+    "d_mem": 16,
+    "orders": [
+      2,
+      3
+    ],
+    "use_canonical": true,
+    "n_heads": 4,
+    "seeds": [
+      [
+        2654435761,
+        324508639
+      ],
+      [
+        2246822519,
+        610839776
+      ],
+      [
+        3266489917,
+        916255320
+      ],
+      [
+        668265263,
+        1220481909
+      ]
+    ],
+    "hash_const_a": 2654435769,
+    "hash_const_b": 2246822507,
+    "table_file": "engram.safetensors",
+    "canon_map_file": "canon_map.bin"
+  },
+  "tokenizer": {
+    "file": "tokenizer.json",
+    "bos_token_id": 0,
+    "eos_token_ids": [
+      0,
+      3
+    ],
+    "pad_token_id": 1,
+    "im_start_id": 2,
+    "im_end_id": 3,
+    "chat_format": "chatml_v1"
+  },
+  "files": {
+    "weights": "weights.safetensors",
+    "tokenizer": "tokenizer.json",
+    "engram": "engram.safetensors",
+    "canon_map": "canon_map.bin"
+  }
+}

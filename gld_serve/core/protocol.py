@@ -1,0 +1,350 @@
+"""Zero-dependency asyncio HTTP/1.1 + OpenAI-compatible SSE server for gld-serve.
+
+Endpoints:
+  - GET  /health
+  - GET  /metrics               (JSON + Prometheus text via ?format=prometheus)
+  - GET  /v1/models
+  - POST /v1/chat/completions   (streaming SSE + non-streaming JSON)
+  - POST /v1/completions        (streaming SSE + non-streaming JSON)
+
+Supports immediate client-disconnect cancellation (frees KV blocks as soon as a stream drops),
+bounded request bodies, and concurrent clients with zero third-party web framework deps.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+from gld_serve.backends.base import SamplingParams
+from gld_serve.core.engine import InferenceEngine
+
+MAX_HEADER_BYTES = 64 * 1024
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+class HTTPServer:
+    def __init__(
+        self,
+        engine: InferenceEngine,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        served_name: str | None = None,
+    ):
+        self.engine = engine
+        self.host = host
+        self.port = port
+        self.served_name = served_name or engine.bundle.name
+        self._server: asyncio.AbstractServer | None = None
+
+    @property
+    def bound_port(self) -> int:
+        if self._server is None or not self._server.sockets:
+            return self.port
+        return int(self._server.sockets[0].getsockname()[1])
+
+    async def start(self) -> None:
+        self.engine.start()
+        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        self.engine.stop()
+
+    async def serve_forever(self) -> None:
+        await self.start()
+        assert self._server is not None
+        async with self._server:
+            await self._server.serve_forever()
+
+    async def _read_request(
+        self, reader: asyncio.StreamReader
+    ) -> tuple[str, str, dict[str, str], bytes] | None:
+        raw_head = await reader.readuntil(b"\r\n\r\n")
+        if len(raw_head) > MAX_HEADER_BYTES:
+            raise ValueError("HTTP headers too large")
+        lines = raw_head.decode("latin-1").split("\r\n")
+        req_line = lines[0].split(" ", 2)
+        if len(req_line) < 2:
+            raise ValueError("Malformed HTTP request line")
+        method, path = req_line[0].upper(), req_line[1]
+        headers: dict[str, str] = {}
+        for ln in lines[1:]:
+            if not ln:
+                continue
+            k, _, v = ln.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        clen = int(headers.get("content-length", "0") or "0")
+        if clen < 0 or clen > MAX_BODY_BYTES:
+            raise ValueError(f"Invalid Content-Length: {clen}")
+        body = await reader.readexactly(clen) if clen > 0 else b""
+        return method, path, headers, body
+
+    async def _send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        payload: Any,
+        reason: str = "OK",
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _send_text(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        text: str,
+        content_type: str = "text/plain; charset=utf-8",
+    ) -> None:
+        body = text.encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status} OK\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _write_chunk(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        await writer.drain()
+
+    def _format_prometheus(self, m: dict[str, Any]) -> str:
+        kv = m["kv"]
+        lines = [
+            f'gld_serve_uptime_seconds {m["uptime_s"]}',
+            f'gld_serve_active_sequences {m["active_sequences"]}',
+            f'gld_serve_waiting_sequences {m["waiting_sequences"]}',
+            f'gld_serve_requests_total {m["total_requests"]}',
+            f'gld_serve_prompt_tokens_total {m["total_prompt_tokens"]}',
+            f'gld_serve_generated_tokens_total {m["total_generated_tokens"]}',
+            f'gld_serve_steps_total {m["total_steps"]}',
+            f'gld_serve_kv_blocks_used {kv["blocks_used"]}',
+            f'gld_serve_kv_blocks_total {kv["blocks_total"]}',
+            f'gld_serve_prefix_hits_total {kv["prefix_hits"]}',
+            f'gld_serve_prefix_misses_total {kv["prefix_misses"]}',
+            f'gld_serve_prefix_tokens_saved_total {kv["prefix_tokens_saved"]}',
+        ]
+        return "\n".join(lines) + "\n"
+
+    def _parse_sampling(self, req: dict[str, Any]) -> SamplingParams:
+        temp = req.get("temperature")
+        temp_f = 0.0 if temp is None else float(temp)
+        top_p = req.get("top_p")
+        top_p_f = 1.0 if top_p is None else float(top_p)
+        rep = float(req.get("repetition_penalty", 1.0) or 1.0)
+        seed = req.get("seed")
+        lp = req.get("logprobs")
+        n_lp = int(req.get("top_logprobs") or 1) if lp is True else int(lp or 0)
+        dola_layer = req.get("dola_layer")
+        dola_alpha = float(req.get("dola_alpha", 0.5))
+        return SamplingParams(
+            temperature=temp_f,
+            top_p=top_p_f,
+            repetition_penalty=rep,
+            seed=None if seed is None else int(seed),
+            dola_layer=None if dola_layer is None else int(dola_layer),
+            dola_alpha=dola_alpha,
+            n_logprobs=n_lp,
+        )
+
+    async def _handle_generate(
+        self,
+        writer: asyncio.StreamWriter,
+        req: dict[str, Any],
+        *,
+        is_chat: bool,
+    ) -> None:
+        max_tokens_raw = req.get("max_tokens", req.get("max_completion_tokens"))
+        max_tokens = 256 if (max_tokens_raw is None and is_chat) else (16 if max_tokens_raw is None else int(max_tokens_raw))
+        stop_raw = req.get("stop") or []
+        stop = tuple([stop_raw] if isinstance(stop_raw, str) else [str(s) for s in stop_raw if s])
+        stream = bool(req.get("stream", False))
+        cartridge = str(req.get("cartridge", "base") or "base")
+        sampling = self._parse_sampling(req)
+
+        budget = max(16, self.engine.bundle.model.max_context - max(0, max_tokens))
+        if is_chat:
+            messages = req.get("messages") or []
+            if not isinstance(messages, list) or not messages:
+                await self._send_json(writer, 400, {"error": {"message": "messages must be a non-empty list"}}, "Bad Request")
+                return
+            prompt_ids = self.engine.tokenizer.format_chat(messages, budget=budget, add_generation_prompt=True)
+        else:
+            prompt = str(req.get("prompt", ""))
+            prompt_ids = self.engine.tokenizer.encode_prompt(prompt, add_bos=True)
+
+        loop = asyncio.get_running_loop()
+        req_id, ev_q = self.engine.submit_async(
+            prompt_tokens=prompt_ids,
+            max_tokens=max_tokens,
+            sampling=sampling,
+            stop_strings=stop,
+            cartridge_id=cartridge,
+            loop=loop,
+        )
+        created = int(time.time())
+        obj_id = f"chatcmpl-{req_id}" if is_chat else f"cmpl-{req_id}"
+
+        if stream:
+            head = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii")
+            writer.write(head)
+            await writer.drain()
+            sent_role = False
+            try:
+                while True:
+                    ev = await ev_q.get()
+                    if ev.error:
+                        err_chunk = f"data: {json.dumps({'error': {'message': ev.error}})}\n\n".encode("utf-8")
+                        await self._write_chunk(writer, err_chunk)
+                        break
+                    if is_chat:
+                        delta: dict[str, Any] = {}
+                        if not sent_role:
+                            delta["role"] = "assistant"
+                            sent_role = True
+                        if ev.text_delta:
+                            delta["content"] = ev.text_delta
+                        payload = {
+                            "id": obj_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": self.served_name,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": ev.finish_reason}],
+                        }
+                    else:
+                        payload = {
+                            "id": obj_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": self.served_name,
+                            "choices": [{"index": 0, "text": ev.text_delta, "finish_reason": ev.finish_reason}],
+                        }
+                    if ev.finish_reason is not None:
+                        payload["usage"] = {
+                            "prompt_tokens": ev.prompt_tokens,
+                            "completion_tokens": ev.completion_tokens,
+                            "total_tokens": ev.prompt_tokens + ev.completion_tokens,
+                        }
+                    await self._write_chunk(writer, f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    if ev.finish_reason is not None:
+                        await self._write_chunk(writer, b"data: [DONE]\n\n")
+                        break
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                self.engine.cancel(req_id)
+                raise
+            return
+
+        # Non-streaming: collect until finished
+        parts: list[str] = []
+        finish_reason = "length"
+        pt, ct = len(prompt_ids), 0
+        try:
+            while True:
+                ev = await ev_q.get()
+                if ev.error:
+                    await self._send_json(writer, 500, {"error": {"message": ev.error}}, "Internal Server Error")
+                    return
+                if ev.text_delta:
+                    parts.append(ev.text_delta)
+                if ev.finish_reason is not None:
+                    finish_reason = ev.finish_reason
+                    pt, ct = ev.prompt_tokens, ev.completion_tokens
+                    break
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            self.engine.cancel(req_id)
+            raise
+
+        text = "".join(parts)
+        if is_chat:
+            choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
+            obj = "chat.completion"
+        else:
+            choice = {"index": 0, "text": text, "finish_reason": finish_reason}
+            obj = "text_completion"
+
+        await self._send_json(
+            writer,
+            200,
+            {
+                "id": obj_id,
+                "object": obj,
+                "created": created,
+                "model": self.served_name,
+                "choices": [choice],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+            },
+        )
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            parsed = await self._read_request(reader)
+            if parsed is None:
+                return
+            method, raw_path, _, body = parsed
+            path, _, query = raw_path.partition("?")
+            clean_path = path.rstrip("/") or "/"
+
+            if method == "GET" and clean_path == "/health":
+                await self._send_json(writer, 200, {"status": "ok", "model": self.served_name})
+            elif method == "GET" and clean_path == "/metrics":
+                m = self.engine.metrics()
+                if "format=prometheus" in query:
+                    await self._send_text(writer, 200, self._format_prometheus(m))
+                else:
+                    await self._send_json(writer, 200, m)
+            elif method == "GET" and clean_path.endswith("/models"):
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "object": "list",
+                        "data": [{"id": self.served_name, "object": "model", "owned_by": "gld-serve"}],
+                    },
+                )
+            elif method == "POST" and clean_path.endswith("/chat/completions"):
+                req = json.loads(body or b"{}")
+                await self._handle_generate(writer, req, is_chat=True)
+            elif method == "POST" and clean_path.endswith("/completions"):
+                req = json.loads(body or b"{}")
+                await self._handle_generate(writer, req, is_chat=False)
+            else:
+                await self._send_json(writer, 404, {"error": {"message": f"Not found: {method} {path}"}}, "Not Found")
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception as exc:
+            try:
+                await self._send_json(writer, 400, {"error": {"message": f"{type(exc).__name__}: {exc}"}}, "Bad Request")
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass

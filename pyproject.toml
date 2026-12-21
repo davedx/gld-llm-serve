@@ -30,6 +30,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["gld_serve"]
+include = ["gld_serve/web/*"]
 
 [tool.ruff]
 line-length = 120

@@ -10,12 +10,13 @@ from gld_serve.backends import create_backend
 from gld_serve.core.bundle import load_bundle
 from gld_serve.core.engine import InferenceEngine
 from gld_serve.core.protocol import HTTPServer
+from gld_serve.core.ratelimit import IPRateLimiter
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gld-serve",
-        description="Lightweight multi-user inference server for GLD-LLM bundles",
+        description="Lightweight multi-user inference server + web chat UI for GLD-LLM bundles",
     )
     ap.add_argument("bundle", type=Path, help="Path to a GLD bundle directory (containing manifest.json)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
@@ -32,6 +33,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-prefill-chunk", type=int, default=256, help="Max prefill tokens per step (default: 256)")
     ap.add_argument("--no-prefix-cache", action="store_true", help="Disable prefix caching")
     ap.add_argument("--cache-limit-gb", type=float, default=8.0, help="MLX allocator cache limit in GB (prevents swap)")
+    # Web UI + IP rate limiting
+    ap.add_argument("--no-ui", action="store_true", help="Disable the built-in web chat UI at /")
+    ap.add_argument("--rate-limit-rpm", type=int, default=20,
+                    help="Max generation requests per minute per IP (default: 20; 0 disables)")
+    ap.add_argument("--rate-limit-concurrency", type=int, default=2,
+                    help="Max concurrent active streams per IP (default: 2; 0 disables)")
+    ap.add_argument("--trust-proxy", action="store_true",
+                    help="Trust CF-Connecting-IP / X-Forwarded-For headers (enable behind Cloudflare Tunnel or proxy)")
+    ap.add_argument("--max-request-tokens", type=int, default=2048,
+                    help="Hard upper clamp on per-request max_tokens (default: 2048)")
     return ap
 
 
@@ -49,7 +60,20 @@ async def _serve(args: argparse.Namespace) -> None:
         kv_dtype=args.kv_dtype,
         enable_prefix_cache=not args.no_prefix_cache,
     )
-    server = HTTPServer(engine, host=args.host, port=args.port, served_name=args.name)
+    limiter = IPRateLimiter(
+        requests_per_minute=args.rate_limit_rpm,
+        max_concurrent_per_ip=args.rate_limit_concurrency,
+        trust_proxy=args.trust_proxy,
+    )
+    server = HTTPServer(
+        engine,
+        host=args.host,
+        port=args.port,
+        served_name=args.name,
+        serve_ui=not args.no_ui,
+        rate_limiter=limiter,
+        max_request_tokens=args.max_request_tokens,
+    )
     await server.start()
 
     kv = engine.kv_manager.stats()
@@ -57,7 +81,9 @@ async def _serve(args: argparse.Namespace) -> None:
         f"gld-serve listening on http://{args.host}:{server.bound_port} "
         f"(model={server.served_name!r}, backend={backend.name}, dtype={bundle.dtype}, "
         f"kv={args.kv_dtype} {kv['blocks_total']}x{args.block_size} blocks, "
-        f"engram={bundle.engram.enabled}, prefix_cache={not args.no_prefix_cache})",
+        f"engram={bundle.engram.enabled}, ui={not args.no_ui}, "
+        f"rate_limit={args.rate_limit_rpm}rpm/{args.rate_limit_concurrency}conc, "
+        f"trust_proxy={args.trust_proxy})",
         flush=True,
     )
 

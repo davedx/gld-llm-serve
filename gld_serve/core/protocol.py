@@ -1,27 +1,47 @@
-"""Zero-dependency asyncio HTTP/1.1 + OpenAI-compatible SSE server for gld-serve.
+"""Zero-dependency asyncio HTTP/1.1 + OpenAI SSE + built-in static web UI server for gld-serve.
 
 Endpoints:
+  - GET  /                      (Casimir Lab chat web UI, unless serve_ui=False)
+  - GET  /style.css, /app.js, /favicon.svg
   - GET  /health
   - GET  /metrics               (JSON + Prometheus text via ?format=prometheus)
   - GET  /v1/models
-  - POST /v1/chat/completions   (streaming SSE + non-streaming JSON)
-  - POST /v1/completions        (streaming SSE + non-streaming JSON)
+  - POST /v1/chat/completions   (streaming SSE + non-streaming JSON, IP rate-limited)
+  - POST /v1/completions        (streaming SSE + non-streaming JSON, IP rate-limited)
 
 Supports immediate client-disconnect cancellation (frees KV blocks as soon as a stream drops),
-bounded request bodies, and concurrent clients with zero third-party web framework deps.
+IP-based sliding-window + concurrency rate limiting (with Cloudflare/proxy IP header support),
+and concurrent clients with zero third-party web framework deps.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 from gld_serve.backends.base import SamplingParams
 from gld_serve.core.engine import InferenceEngine
+from gld_serve.core.ratelimit import IPRateLimiter
 
 MAX_HEADER_BYTES = 64 * 1024
-MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_BODY_BYTES = 4 * 1024 * 1024
+
+_WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+_STATIC_FILES: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+
+_SECURITY_HEADERS = (
+    "X-Content-Type-Options: nosniff\r\n"
+    "X-Frame-Options: DENY\r\n"
+    "Referrer-Policy: no-referrer\r\n"
+)
 
 
 class HTTPServer:
@@ -32,12 +52,30 @@ class HTTPServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         served_name: str | None = None,
+        serve_ui: bool = True,
+        rate_limiter: IPRateLimiter | None = None,
+        max_request_tokens: int = 2048,
     ):
         self.engine = engine
         self.host = host
         self.port = port
         self.served_name = served_name or engine.bundle.name
+        self.serve_ui = serve_ui
+        self.rate_limiter = rate_limiter if rate_limiter is not None else IPRateLimiter(
+            requests_per_minute=0, max_concurrent_per_ip=0
+        )
+        self.max_request_tokens = max(1, int(max_request_tokens))
         self._server: asyncio.AbstractServer | None = None
+        self._static_cache: dict[str, tuple[bytes, str]] = {}
+        if self.serve_ui:
+            self._load_static_assets()
+
+    def _load_static_assets(self) -> None:
+        self._static_cache.clear()
+        for route, (filename, ctype) in _STATIC_FILES.items():
+            p = _WEB_DIR / filename
+            if p.exists():
+                self._static_cache[route] = (p.read_bytes(), ctype)
 
     @property
     def bound_port(self) -> int:
@@ -91,30 +129,36 @@ class HTTPServer:
         status: int,
         payload: Any,
         reason: str = "OK",
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (extra_headers or {}).items())
         head = (
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"{_SECURITY_HEADERS}"
+            f"{extra}"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode("ascii")
         writer.write(head + body)
         await writer.drain()
 
-    async def _send_text(
+    async def _send_bytes(
         self,
         writer: asyncio.StreamWriter,
         status: int,
-        text: str,
-        content_type: str = "text/plain; charset=utf-8",
+        body: bytes,
+        content_type: str,
+        cache_control: str = "no-cache",
     ) -> None:
-        body = text.encode("utf-8")
         head = (
             f"HTTP/1.1 {status} OK\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: {cache_control}\r\n"
+            f"{_SECURITY_HEADERS}"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode("ascii")
@@ -125,8 +169,14 @@ class HTTPServer:
         writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
         await writer.drain()
 
+    def _metrics_payload(self) -> dict[str, Any]:
+        m = self.engine.metrics()
+        m["rate_limit"] = self.rate_limiter.stats()
+        return m
+
     def _format_prometheus(self, m: dict[str, Any]) -> str:
         kv = m["kv"]
+        rl = m["rate_limit"]
         lines = [
             f'gld_serve_uptime_seconds {m["uptime_s"]}',
             f'gld_serve_active_sequences {m["active_sequences"]}',
@@ -140,15 +190,18 @@ class HTTPServer:
             f'gld_serve_prefix_hits_total {kv["prefix_hits"]}',
             f'gld_serve_prefix_misses_total {kv["prefix_misses"]}',
             f'gld_serve_prefix_tokens_saved_total {kv["prefix_tokens_saved"]}',
+            f'gld_serve_rate_limit_rejected_rpm_total {rl["rejected_rpm"]}',
+            f'gld_serve_rate_limit_rejected_concurrency_total {rl["rejected_concurrency"]}',
+            f'gld_serve_rate_limit_active_ips {rl["active_ips"]}',
         ]
         return "\n".join(lines) + "\n"
 
     def _parse_sampling(self, req: dict[str, Any]) -> SamplingParams:
         temp = req.get("temperature")
-        temp_f = 0.0 if temp is None else float(temp)
+        temp_f = 0.0 if temp is None else max(0.0, min(2.0, float(temp)))
         top_p = req.get("top_p")
-        top_p_f = 1.0 if top_p is None else float(top_p)
-        rep = float(req.get("repetition_penalty", 1.0) or 1.0)
+        top_p_f = 1.0 if top_p is None else max(0.01, min(1.0, float(top_p)))
+        rep = max(0.5, min(2.0, float(req.get("repetition_penalty", 1.0) or 1.0)))
         seed = req.get("seed")
         lp = req.get("logprobs")
         n_lp = int(req.get("top_logprobs") or 1) if lp is True else int(lp or 0)
@@ -161,60 +214,82 @@ class HTTPServer:
             seed=None if seed is None else int(seed),
             dola_layer=None if dola_layer is None else int(dola_layer),
             dola_alpha=dola_alpha,
-            n_logprobs=n_lp,
+            n_logprobs=min(20, max(0, n_lp)),
         )
 
     async def _handle_generate(
         self,
         writer: asyncio.StreamWriter,
         req: dict[str, Any],
+        headers: dict[str, str],
+        peer_ip: str,
         *,
         is_chat: bool,
     ) -> None:
-        max_tokens_raw = req.get("max_tokens", req.get("max_completion_tokens"))
-        max_tokens = 256 if (max_tokens_raw is None and is_chat) else (16 if max_tokens_raw is None else int(max_tokens_raw))
-        stop_raw = req.get("stop") or []
-        stop = tuple([stop_raw] if isinstance(stop_raw, str) else [str(s) for s in stop_raw if s])
-        stream = bool(req.get("stream", False))
-        cartridge = str(req.get("cartridge", "base") or "base")
-        sampling = self._parse_sampling(req)
+        client_ip = self.rate_limiter.extract_ip(peer_ip, headers)
+        decision = self.rate_limiter.acquire(client_ip)
+        if not decision.allowed:
+            await self._send_json(
+                writer,
+                429,
+                {"error": {"message": decision.reason, "type": "rate_limit_error"}},
+                "Too Many Requests",
+                extra_headers={"Retry-After": str(decision.retry_after_s)},
+            )
+            return
 
-        budget = max(16, self.engine.bundle.model.max_context - max(0, max_tokens))
-        if is_chat:
-            messages = req.get("messages") or []
-            if not isinstance(messages, list) or not messages:
-                await self._send_json(writer, 400, {"error": {"message": "messages must be a non-empty list"}}, "Bad Request")
-                return
-            prompt_ids = self.engine.tokenizer.format_chat(messages, budget=budget, add_generation_prompt=True)
-        else:
-            prompt = str(req.get("prompt", ""))
-            prompt_ids = self.engine.tokenizer.encode_prompt(prompt, add_bos=True)
+        req_id: str | None = None
+        try:
+            max_tokens_raw = req.get("max_tokens", req.get("max_completion_tokens"))
+            default_mt = 512 if is_chat else 16
+            max_tokens = default_mt if max_tokens_raw is None else int(max_tokens_raw)
+            max_tokens = max(0, min(max_tokens, self.max_request_tokens))
 
-        loop = asyncio.get_running_loop()
-        req_id, ev_q = self.engine.submit_async(
-            prompt_tokens=prompt_ids,
-            max_tokens=max_tokens,
-            sampling=sampling,
-            stop_strings=stop,
-            cartridge_id=cartridge,
-            loop=loop,
-        )
-        created = int(time.time())
-        obj_id = f"chatcmpl-{req_id}" if is_chat else f"cmpl-{req_id}"
+            stop_raw = req.get("stop") or []
+            stop = tuple([stop_raw] if isinstance(stop_raw, str) else [str(s) for s in stop_raw if s])
+            stream = bool(req.get("stream", False))
+            cartridge = str(req.get("cartridge", "base") or "base")
+            sampling = self._parse_sampling(req)
 
-        if stream:
-            head = (
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream; charset=utf-8\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Transfer-Encoding: chunked\r\n"
-                "Connection: close\r\n"
-                "\r\n"
-            ).encode("ascii")
-            writer.write(head)
-            await writer.drain()
-            sent_role = False
-            try:
+            budget = max(16, self.engine.bundle.model.max_context - max(0, max_tokens))
+            if is_chat:
+                messages = req.get("messages") or []
+                if not isinstance(messages, list) or not messages:
+                    await self._send_json(
+                        writer, 400, {"error": {"message": "messages must be a non-empty list"}}, "Bad Request"
+                    )
+                    return
+                prompt_ids = self.engine.tokenizer.format_chat(messages, budget=budget, add_generation_prompt=True)
+            else:
+                prompt = str(req.get("prompt", ""))
+                prompt_ids = self.engine.tokenizer.encode_prompt(prompt, add_bos=True)
+
+            loop = asyncio.get_running_loop()
+            req_id, ev_q = self.engine.submit_async(
+                prompt_tokens=prompt_ids,
+                max_tokens=max_tokens,
+                sampling=sampling,
+                stop_strings=stop,
+                cartridge_id=cartridge,
+                loop=loop,
+            )
+            created = int(time.time())
+            obj_id = f"chatcmpl-{req_id}" if is_chat else f"cmpl-{req_id}"
+
+            if stream:
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "X-Accel-Buffering: no\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    f"{_SECURITY_HEADERS}"
+                    "Connection: close\r\n"
+                    "\r\n"
+                ).encode("ascii")
+                writer.write(head)
+                await writer.drain()
+                sent_role = False
                 while True:
                     ev = await ev_q.get()
                     if ev.error:
@@ -228,7 +303,7 @@ class HTTPServer:
                             sent_role = True
                         if ev.text_delta:
                             delta["content"] = ev.text_delta
-                        payload = {
+                        payload: dict[str, Any] = {
                             "id": obj_id,
                             "object": "chat.completion.chunk",
                             "created": created,
@@ -249,22 +324,20 @@ class HTTPServer:
                             "completion_tokens": ev.completion_tokens,
                             "total_tokens": ev.prompt_tokens + ev.completion_tokens,
                         }
-                    await self._write_chunk(writer, f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    await self._write_chunk(
+                        writer, f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
                     if ev.finish_reason is not None:
                         await self._write_chunk(writer, b"data: [DONE]\n\n")
                         break
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
-            except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
-                self.engine.cancel(req_id)
-                raise
-            return
+                return
 
-        # Non-streaming: collect until finished
-        parts: list[str] = []
-        finish_reason = "length"
-        pt, ct = len(prompt_ids), 0
-        try:
+            # Non-streaming: collect until finished
+            parts: list[str] = []
+            finish_reason = "length"
+            pt, ct = len(prompt_ids), 0
             while True:
                 ev = await ev_q.get()
                 if ev.error:
@@ -276,46 +349,57 @@ class HTTPServer:
                     finish_reason = ev.finish_reason
                     pt, ct = ev.prompt_tokens, ev.completion_tokens
                     break
+
+            text = "".join(parts)
+            if is_chat:
+                choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
+                obj = "chat.completion"
+            else:
+                choice = {"index": 0, "text": text, "finish_reason": finish_reason}
+                obj = "text_completion"
+
+            await self._send_json(
+                writer,
+                200,
+                {
+                    "id": obj_id,
+                    "object": obj,
+                    "created": created,
+                    "model": self.served_name,
+                    "choices": [choice],
+                    "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+                },
+            )
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
-            self.engine.cancel(req_id)
+            if req_id is not None:
+                self.engine.cancel(req_id)
             raise
-
-        text = "".join(parts)
-        if is_chat:
-            choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
-            obj = "chat.completion"
-        else:
-            choice = {"index": 0, "text": text, "finish_reason": finish_reason}
-            obj = "text_completion"
-
-        await self._send_json(
-            writer,
-            200,
-            {
-                "id": obj_id,
-                "object": obj,
-                "created": created,
-                "model": self.served_name,
-                "choices": [choice],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
-            },
-        )
+        finally:
+            self.rate_limiter.release(client_ip)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
         try:
             parsed = await self._read_request(reader)
             if parsed is None:
                 return
-            method, raw_path, _, body = parsed
+            method, raw_path, headers, body = parsed
             path, _, query = raw_path.partition("?")
             clean_path = path.rstrip("/") or "/"
 
-            if method == "GET" and clean_path == "/health":
+            if method == "GET" and self.serve_ui and clean_path in self._static_cache:
+                data, ctype = self._static_cache[clean_path]
+                cc = "public, max-age=300" if clean_path != "/" else "no-cache"
+                await self._send_bytes(writer, 200, data, ctype, cache_control=cc)
+            elif method == "GET" and clean_path == "/health":
                 await self._send_json(writer, 200, {"status": "ok", "model": self.served_name})
             elif method == "GET" and clean_path == "/metrics":
-                m = self.engine.metrics()
+                m = self._metrics_payload()
                 if "format=prometheus" in query:
-                    await self._send_text(writer, 200, self._format_prometheus(m))
+                    await self._send_bytes(
+                        writer, 200, self._format_prometheus(m).encode("utf-8"), "text/plain; charset=utf-8"
+                    )
                 else:
                     await self._send_json(writer, 200, m)
             elif method == "GET" and clean_path.endswith("/models"):
@@ -324,15 +408,22 @@ class HTTPServer:
                     200,
                     {
                         "object": "list",
-                        "data": [{"id": self.served_name, "object": "model", "owned_by": "gld-serve"}],
+                        "data": [
+                            {
+                                "id": self.served_name,
+                                "object": "model",
+                                "owned_by": "casimir-lab",
+                                "max_context": self.engine.bundle.model.max_context,
+                            }
+                        ],
                     },
                 )
             elif method == "POST" and clean_path.endswith("/chat/completions"):
                 req = json.loads(body or b"{}")
-                await self._handle_generate(writer, req, is_chat=True)
+                await self._handle_generate(writer, req, headers, peer_ip, is_chat=True)
             elif method == "POST" and clean_path.endswith("/completions"):
                 req = json.loads(body or b"{}")
-                await self._handle_generate(writer, req, is_chat=False)
+                await self._handle_generate(writer, req, headers, peer_ip, is_chat=False)
             else:
                 await self._send_json(writer, 404, {"error": {"message": f"Not found: {method} {path}"}}, "Not Found")
         except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):

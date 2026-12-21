@@ -1,0 +1,22 @@
+# Example Cloudflare Tunnel config for exposing gld-serve at https://chat.casimirlab.nl
+# Copy to ~/.cloudflared/config.yml and fill in <TUNNEL-UUID> after running:
+#   brew install cloudflared
+#   cloudflared tunnel login
+#   cloudflared tunnel create casimir-chat
+#   cloudflared tunnel route dns casimir-chat chat.casimirlab.nl
+#   cloudflared tunnel run casimir-chat
+#
+# Start gld-serve with --trust-proxy so the IP rate limiter reads CF-Connecting-IP:
+#   uv run gld-serve bundles/gld-350m-v1 --host 127.0.0.1 --port 8080 \
+#     --trust-proxy --rate-limit-rpm 20 --rate-limit-concurrency 2
+
+tunnel: <TUNNEL-UUID>
+credentials-file: /Users/dave/.cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: chat.casimirlab.nl
+    service: http://127.0.0.1:8080
+    originRequest:
+      noTLSVerify: false
+      disableChunkedEncoding: false
+  - service: http_status:404

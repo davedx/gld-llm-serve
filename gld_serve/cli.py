@@ -9,6 +9,7 @@ from pathlib import Path
 from gld_serve.backends import create_backend
 from gld_serve.core.bundle import load_bundle
 from gld_serve.core.engine import InferenceEngine
+from gld_serve.core.logger import RequestLogger
 from gld_serve.core.protocol import HTTPServer
 from gld_serve.core.ratelimit import IPRateLimiter
 
@@ -43,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Trust CF-Connecting-IP / X-Forwarded-For headers (enable behind Cloudflare Tunnel or proxy)")
     ap.add_argument("--max-request-tokens", type=int, default=2048,
                     help="Hard upper clamp on per-request max_tokens (default: 2048)")
+    ap.add_argument("--log-requests", type=Path, default=None,
+                    help="Append structured JSONL query/response records to this file")
+    ap.add_argument("--log-rotate-mb", type=float, default=256.0,
+                    help="Rotate --log-requests file after this many MB (default: 256; 0 disables)")
     return ap
 
 
@@ -65,6 +70,11 @@ async def _serve(args: argparse.Namespace) -> None:
         max_concurrent_per_ip=args.rate_limit_concurrency,
         trust_proxy=args.trust_proxy,
     )
+    req_logger = (
+        RequestLogger(args.log_requests, rotate_mb=args.log_rotate_mb)
+        if args.log_requests is not None
+        else None
+    )
     server = HTTPServer(
         engine,
         host=args.host,
@@ -73,6 +83,7 @@ async def _serve(args: argparse.Namespace) -> None:
         serve_ui=not args.no_ui,
         rate_limiter=limiter,
         max_request_tokens=args.max_request_tokens,
+        request_logger=req_logger,
     )
     await server.start()
 
@@ -83,7 +94,7 @@ async def _serve(args: argparse.Namespace) -> None:
         f"kv={args.kv_dtype} {kv['blocks_total']}x{args.block_size} blocks, "
         f"engram={bundle.engram.enabled}, ui={not args.no_ui}, "
         f"rate_limit={args.rate_limit_rpm}rpm/{args.rate_limit_concurrency}conc, "
-        f"trust_proxy={args.trust_proxy})",
+        f"trust_proxy={args.trust_proxy}, log_requests={args.log_requests})",
         flush=True,
     )
 

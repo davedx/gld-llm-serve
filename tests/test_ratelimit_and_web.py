@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
 from gld_serve.backends.mlx_metal import MLXMetalBackend
 from gld_serve.core.bundle import load_bundle
 from gld_serve.core.engine import InferenceEngine
+from gld_serve.core.logger import RequestLogger
 from gld_serve.core.protocol import HTTPServer
 from gld_serve.core.ratelimit import IPRateLimiter
 
@@ -112,6 +114,9 @@ class TestWebUIAndRateLimitHTTP(unittest.IsolatedAsyncioTestCase):
             max_prefill_chunk=16,
             kv_dtype="float32",
         )
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.log_path = Path(self._tmpdir.name) / "requests.jsonl"
+        self.logger = RequestLogger(self.log_path)
         self.limiter = IPRateLimiter(requests_per_minute=2, max_concurrent_per_ip=2, trust_proxy=True)
         self.server = HTTPServer(
             self.engine,
@@ -121,16 +126,18 @@ class TestWebUIAndRateLimitHTTP(unittest.IsolatedAsyncioTestCase):
             serve_ui=True,
             rate_limiter=self.limiter,
             max_request_tokens=4,
+            request_logger=self.logger,
         )
         await self.server.start()
         self.port = self.server.bound_port
 
     async def asyncTearDown(self):
         await self.server.stop()
+        self._tmpdir.cleanup()
 
     async def test_serves_web_ui_assets_with_security_headers(self):
         for path, expected_ct, snippet in (
-            ("/", "text/html", b"Casimir Lab"),
+            ("/", "text/html", b"chats are recorded for training and model improvement"),
             ("/style.css", "text/css", b"--accent: #c8501e"),
             ("/app.js", "application/javascript", b"casimir_chat_v1"),
             ("/favicon.svg", "image/svg+xml", b"<svg"),
@@ -173,6 +180,46 @@ class TestWebUIAndRateLimitHTTP(unittest.IsolatedAsyncioTestCase):
         st_m, _, bm = await _raw_http(self.port, "GET", "/metrics?format=prometheus")
         self.assertEqual(st_m, 200)
         self.assertIn("gld_serve_rate_limit_rejected_rpm_total 1", bm.decode("utf-8"))
+
+        # Verify structured JSONL request log captured all 4 requests (including raw IP + 429)
+        rows = [json.loads(ln) for ln in self.log_path.read_text().splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["client_ip"], "203.0.113.10")
+        self.assertEqual(rows[0]["status"], 200)
+        self.assertEqual(rows[0]["endpoint"], "/v1/chat/completions")
+        self.assertEqual(rows[0]["messages"], payload["messages"])
+        self.assertIsInstance(rows[0]["response"], str)
+        self.assertGreater(rows[0]["prompt_tokens"], 0)
+        self.assertIsNotNone(rows[0]["ttft_ms"])
+        self.assertEqual(rows[2]["status"], 429)
+        self.assertEqual(rows[2]["finish_reason"], "rate_limited")
+        self.assertEqual(rows[2]["client_ip"], "203.0.113.10")
+        self.assertEqual(rows[3]["client_ip"], "203.0.113.20")
+        self.assertEqual(rows[3]["status"], 200)
+
+    async def test_streaming_chat_logs_full_response_and_ttft(self):
+        payload = {
+            "messages": [{"role": "user", "content": "De Nederlandse taal"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "stream": True,
+        }
+        st, _, _ = await _raw_http(
+            self.port, "POST", "/v1/chat/completions", body=payload,
+            extra_headers={"CF-Connecting-IP": "198.51.100.42", "User-Agent": "TestClient/1.0"},
+        )
+        self.assertEqual(st, 200)
+        rows = [json.loads(ln) for ln in self.log_path.read_text().splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertTrue(r["stream"])
+        self.assertEqual(r["client_ip"], "198.51.100.42")
+        self.assertEqual(r["user_agent"], "TestClient/1.0")
+        self.assertEqual(r["status"], 200)
+        self.assertGreater(r["completion_tokens"], 0)
+        self.assertGreater(len(r["response"]), 0)
+        self.assertIsNotNone(r["ttft_ms"])
+        self.assertGreaterEqual(r["latency_ms"], r["ttft_ms"])
 
     async def test_no_ui_mode_returns_404_at_root(self):
         srv_no_ui = HTTPServer(self.engine, host="127.0.0.1", port=0, serve_ui=False)

@@ -37,6 +37,7 @@ trap cleanup INT TERM EXIT
   --host 127.0.0.1 --port "$PORT" \
   --kv-pool-mb "$KV_POOL_MB" --kv-dtype "$KV_DTYPE" \
   --trust-proxy --rate-limit-rpm "$RPM" --rate-limit-concurrency "$CONC" \
+  --log-requests "$SERVE_DIR/logs/requests.jsonl" \
   2>&1 | tee "$SERVE_DIR/logs/gld-serve.log" &
 SERVER_PID=$!
 

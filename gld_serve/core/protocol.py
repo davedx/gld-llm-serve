@@ -23,6 +23,7 @@ from typing import Any
 
 from gld_serve.backends.base import SamplingParams
 from gld_serve.core.engine import InferenceEngine
+from gld_serve.core.logger import RequestLogger, utc_now_iso
 from gld_serve.core.ratelimit import IPRateLimiter
 
 MAX_HEADER_BYTES = 64 * 1024
@@ -55,6 +56,7 @@ class HTTPServer:
         serve_ui: bool = True,
         rate_limiter: IPRateLimiter | None = None,
         max_request_tokens: int = 2048,
+        request_logger: RequestLogger | None = None,
     ):
         self.engine = engine
         self.host = host
@@ -65,6 +67,7 @@ class HTTPServer:
             requests_per_minute=0, max_concurrent_per_ip=0
         )
         self.max_request_tokens = max(1, int(max_request_tokens))
+        self.request_logger = request_logger
         self._server: asyncio.AbstractServer | None = None
         self._static_cache: dict[str, tuple[bytes, str]] = {}
         if self.serve_ui:
@@ -93,6 +96,8 @@ class HTTPServer:
             await self._server.wait_closed()
             self._server = None
         self.engine.stop()
+        if self.request_logger is not None:
+            self.request_logger.close()
 
     async def serve_forever(self) -> None:
         await self.start()
@@ -226,9 +231,69 @@ class HTTPServer:
         *,
         is_chat: bool,
     ) -> None:
+        t_start = time.perf_counter()
+        endpoint = "/v1/chat/completions" if is_chat else "/v1/completions"
         client_ip = self.rate_limiter.extract_ip(peer_ip, headers)
+        user_agent = headers.get("user-agent", "")
+        stream = bool(req.get("stream", False))
+        cartridge = str(req.get("cartridge", "base") or "base")
+
+        def _write_log(
+            *,
+            request_id: str | None,
+            status: int,
+            response_text: str,
+            finish_reason: str | None,
+            prompt_tokens: int,
+            completion_tokens: int,
+            ttft_ms: float | None,
+            params_dict: dict[str, Any] | None,
+            error: str | None = None,
+        ) -> None:
+            if self.request_logger is None:
+                return
+            elapsed_s = max(1e-6, time.perf_counter() - t_start)
+            rec: dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "request_id": request_id,
+                "endpoint": endpoint,
+                "model": self.served_name,
+                "cartridge": cartridge,
+                "client_ip": client_ip,
+                "user_agent": user_agent,
+                "status": status,
+                "stream": stream,
+            }
+            if is_chat:
+                rec["messages"] = req.get("messages")
+            else:
+                rec["prompt"] = req.get("prompt", "")
+            rec.update({
+                "params": params_dict,
+                "response": response_text,
+                "finish_reason": finish_reason,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "ttft_ms": None if ttft_ms is None else round(ttft_ms, 2),
+                "latency_ms": round(elapsed_s * 1000.0, 2),
+                "tok_per_sec": round(completion_tokens / elapsed_s, 2) if completion_tokens > 0 else 0.0,
+                "error": error,
+            })
+            self.request_logger.log(rec)
+
         decision = self.rate_limiter.acquire(client_ip)
         if not decision.allowed:
+            _write_log(
+                request_id=None,
+                status=429,
+                response_text="",
+                finish_reason="rate_limited",
+                prompt_tokens=0,
+                completion_tokens=0,
+                ttft_ms=None,
+                params_dict=None,
+                error=decision.reason,
+            )
             await self._send_json(
                 writer,
                 429,
@@ -239,6 +304,12 @@ class HTTPServer:
             return
 
         req_id: str | None = None
+        collected_parts: list[str] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        ttft_ms: float | None = None
+        params_dict: dict[str, Any] | None = None
+        logged = False
         try:
             max_tokens_raw = req.get("max_tokens", req.get("max_completion_tokens"))
             default_mt = 512 if is_chat else 16
@@ -247,14 +318,34 @@ class HTTPServer:
 
             stop_raw = req.get("stop") or []
             stop = tuple([stop_raw] if isinstance(stop_raw, str) else [str(s) for s in stop_raw if s])
-            stream = bool(req.get("stream", False))
-            cartridge = str(req.get("cartridge", "base") or "base")
             sampling = self._parse_sampling(req)
+            params_dict = {
+                "temperature": sampling.temperature,
+                "top_p": sampling.top_p,
+                "repetition_penalty": sampling.repetition_penalty,
+                "max_tokens": max_tokens,
+                "stop": list(stop),
+                "seed": sampling.seed,
+                "dola_layer": sampling.dola_layer,
+                "dola_alpha": sampling.dola_alpha,
+            }
 
             budget = max(16, self.engine.bundle.model.max_context - max(0, max_tokens))
             if is_chat:
                 messages = req.get("messages") or []
                 if not isinstance(messages, list) or not messages:
+                    _write_log(
+                        request_id=None,
+                        status=400,
+                        response_text="",
+                        finish_reason="error",
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        ttft_ms=None,
+                        params_dict=params_dict,
+                        error="messages must be a non-empty list",
+                    )
+                    logged = True
                     await self._send_json(
                         writer, 400, {"error": {"message": "messages must be a non-empty list"}}, "Bad Request"
                     )
@@ -264,6 +355,7 @@ class HTTPServer:
                 prompt = str(req.get("prompt", ""))
                 prompt_ids = self.engine.tokenizer.encode_prompt(prompt, add_bos=True)
 
+            prompt_tokens = len(prompt_ids)
             loop = asyncio.get_running_loop()
             req_id, ev_q = self.engine.submit_async(
                 prompt_tokens=prompt_ids,
@@ -290,12 +382,22 @@ class HTTPServer:
                 writer.write(head)
                 await writer.drain()
                 sent_role = False
+                final_reason: str | None = None
+                err_msg: str | None = None
                 while True:
                     ev = await ev_q.get()
                     if ev.error:
+                        err_msg = ev.error
+                        final_reason = "error"
                         err_chunk = f"data: {json.dumps({'error': {'message': ev.error}})}\n\n".encode("utf-8")
                         await self._write_chunk(writer, err_chunk)
                         break
+                    if ttft_ms is None and (ev.token_id is not None or ev.text_delta):
+                        ttft_ms = (time.perf_counter() - t_start) * 1000.0
+                    if ev.text_delta:
+                        collected_parts.append(ev.text_delta)
+                    if ev.completion_tokens:
+                        completion_tokens = ev.completion_tokens
                     if is_chat:
                         delta: dict[str, Any] = {}
                         if not sent_role:
@@ -319,6 +421,9 @@ class HTTPServer:
                             "choices": [{"index": 0, "text": ev.text_delta, "finish_reason": ev.finish_reason}],
                         }
                     if ev.finish_reason is not None:
+                        final_reason = ev.finish_reason
+                        prompt_tokens = ev.prompt_tokens
+                        completion_tokens = ev.completion_tokens
                         payload["usage"] = {
                             "prompt_tokens": ev.prompt_tokens,
                             "completion_tokens": ev.completion_tokens,
@@ -332,25 +437,51 @@ class HTTPServer:
                         break
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
+                _write_log(
+                    request_id=req_id,
+                    status=500 if err_msg else 200,
+                    response_text="".join(collected_parts),
+                    finish_reason=final_reason,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    ttft_ms=ttft_ms,
+                    params_dict=params_dict,
+                    error=err_msg,
+                )
+                logged = True
                 return
 
             # Non-streaming: collect until finished
-            parts: list[str] = []
             finish_reason = "length"
-            pt, ct = len(prompt_ids), 0
             while True:
                 ev = await ev_q.get()
                 if ev.error:
+                    _write_log(
+                        request_id=req_id,
+                        status=500,
+                        response_text="".join(collected_parts),
+                        finish_reason="error",
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        ttft_ms=ttft_ms,
+                        params_dict=params_dict,
+                        error=ev.error,
+                    )
+                    logged = True
                     await self._send_json(writer, 500, {"error": {"message": ev.error}}, "Internal Server Error")
                     return
+                if ttft_ms is None and (ev.token_id is not None or ev.text_delta):
+                    ttft_ms = (time.perf_counter() - t_start) * 1000.0
                 if ev.text_delta:
-                    parts.append(ev.text_delta)
+                    collected_parts.append(ev.text_delta)
+                if ev.completion_tokens:
+                    completion_tokens = ev.completion_tokens
                 if ev.finish_reason is not None:
                     finish_reason = ev.finish_reason
-                    pt, ct = ev.prompt_tokens, ev.completion_tokens
+                    prompt_tokens, completion_tokens = ev.prompt_tokens, ev.completion_tokens
                     break
 
-            text = "".join(parts)
+            text = "".join(collected_parts)
             if is_chat:
                 choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}
                 obj = "chat.completion"
@@ -358,6 +489,17 @@ class HTTPServer:
                 choice = {"index": 0, "text": text, "finish_reason": finish_reason}
                 obj = "text_completion"
 
+            _write_log(
+                request_id=req_id,
+                status=200,
+                response_text=text,
+                finish_reason=finish_reason,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                ttft_ms=ttft_ms,
+                params_dict=params_dict,
+            )
+            logged = True
             await self._send_json(
                 writer,
                 200,
@@ -367,12 +509,42 @@ class HTTPServer:
                     "created": created,
                     "model": self.served_name,
                     "choices": [choice],
-                    "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                    },
                 },
             )
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             if req_id is not None:
                 self.engine.cancel(req_id)
+            if not logged:
+                _write_log(
+                    request_id=req_id,
+                    status=200 if stream else 499,
+                    response_text="".join(collected_parts),
+                    finish_reason="cancelled",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    ttft_ms=ttft_ms,
+                    params_dict=params_dict,
+                    error="client_disconnected",
+                )
+            raise
+        except Exception as exc:
+            if not logged:
+                _write_log(
+                    request_id=req_id,
+                    status=400,
+                    response_text="".join(collected_parts),
+                    finish_reason="error",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    ttft_ms=ttft_ms,
+                    params_dict=params_dict,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             raise
         finally:
             self.rate_limiter.release(client_ip)

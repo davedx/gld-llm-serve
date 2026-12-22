@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 
 from tokenizers import Tokenizer
 
@@ -60,10 +61,37 @@ class GLDTokenizer:
         }
         self._bytes_cache: dict[int, bytes] = {}
         self._nl_ids = self.encode_raw("\n")
+        # Control tags valid inside assistant history (never allowed in untrusted user text)
+        self._assistant_specials: dict[str, int] = {}
+        for tag in ("<|think|>", "<|/think|>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"):
+            tid = self._tok.token_to_id(tag)
+            if tid is not None:
+                self._assistant_specials[tag] = int(tid)
+        self._assistant_split_re = (
+            re.compile("(" + "|".join(re.escape(k) for k in self._assistant_specials) + ")")
+            if self._assistant_specials
+            else None
+        )
 
     def encode_raw(self, text: str) -> list[int]:
         """Encode plain text without interpreting special-token literals as control tokens."""
         return list(self._tok.encode(text, add_special_tokens=False).ids)
+
+    def encode_assistant(self, text: str) -> list[int]:
+        """Encode assistant content, preserving <|think|>/<tool_call> as true special IDs
+        while keeping <|im_start|>/<|im_end|>/<|endoftext|> safely escaped as plain text."""
+        if not self._assistant_split_re or not text:
+            return self.encode_raw(text)
+        out: list[int] = []
+        for part in self._assistant_split_re.split(text):
+            if not part:
+                continue
+            tid = self._assistant_specials.get(part)
+            if tid is not None:
+                out.append(tid)
+            else:
+                out.extend(self.encode_raw(part))
+        return out
 
     def encode_prompt(self, text: str, add_bos: bool = True) -> list[int]:
         ids = self.encode_raw(text)
@@ -94,7 +122,8 @@ class GLDTokenizer:
         for m in messages:
             role = str(m.get("role", "user"))
             content = str(m.get("content") or "")
-            turns.append([s] + self.encode_raw(role + "\n") + self.encode_raw(content) + [e] + nl)
+            body_ids = self.encode_assistant(content) if role == "assistant" else self.encode_raw(content)
+            turns.append([s] + self.encode_raw(role + "\n") + body_ids + [e] + nl)
 
         tail = ([s] + self.encode_raw("assistant\n")) if add_generation_prompt else []
         sys_n = 1 if messages and messages[0].get("role") == "system" else 0

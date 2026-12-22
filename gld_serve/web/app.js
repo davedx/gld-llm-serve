@@ -7,6 +7,8 @@ const THEME_KEY = "casimir_chat_theme_v1";
 const DEFAULT_SETTINGS = {
   systemPrompt: "",
   temperature: 0.6,
+  topP: 0.9,
+  repetitionPenalty: 1.1,
   maxTokens: 768,
 };
 
@@ -32,6 +34,10 @@ const settingsPopover = document.getElementById("settings-popover");
 const settingSystemEl = document.getElementById("setting-system");
 const settingTempEl = document.getElementById("setting-temp");
 const settingTempValEl = document.getElementById("setting-temp-val");
+const settingTopPEl = document.getElementById("setting-topp");
+const settingTopPValEl = document.getElementById("setting-topp-val");
+const settingRepEl = document.getElementById("setting-rep");
+const settingRepValEl = document.getElementById("setting-rep-val");
 const settingMaxTokEl = document.getElementById("setting-maxtok");
 const settingMaxTokValEl = document.getElementById("setting-maxtok-val");
 const settingsResetBtn = document.getElementById("settings-reset");
@@ -492,13 +498,27 @@ async function regenerateLast() {
   await streamAssistantReply(chat);
 }
 
+function stripThinkForHistory(text) {
+  if (!text) return "";
+  // Remove completed <|think|>...<|/think|> blocks from prior turns (matches DeepSeek-R1/Qwen3 multi-turn practice)
+  let cleaned = text.replace(/<\|think\|>[\s\S]*?<\|\/think\|>\s*/g, "");
+  // Also drop an unclosed <|think|> tail (e.g. from a truncated/stopped turn) and stray orphan closing tags
+  const unclosed = cleaned.indexOf("<|think|>");
+  if (unclosed !== -1) cleaned = cleaned.slice(0, unclosed);
+  cleaned = cleaned.replace(/<\|\/think\|>\s*/g, "");
+  return cleaned.trim();
+}
+
 async function streamAssistantReply(chat) {
   const payloadMessages = [];
   if (settings.systemPrompt.trim()) {
     payloadMessages.push({ role: "system", content: settings.systemPrompt.trim() });
   }
   for (const m of chat.messages) {
-    payloadMessages.push({ role: m.role, content: m.content });
+    const content = m.role === "assistant" ? stripThinkForHistory(m.content) : m.content;
+    if (content) {
+      payloadMessages.push({ role: m.role, content });
+    }
   }
 
   const assistantMsg = { role: "assistant", content: "", streaming: true };
@@ -519,6 +539,8 @@ async function streamAssistantReply(chat) {
         model: activeModel,
         messages: payloadMessages,
         temperature: Number(settings.temperature),
+        top_p: Number(settings.topP),
+        repetition_penalty: Number(settings.repetitionPenalty),
         max_tokens: Number(settings.maxTokens),
         stream: true,
       }),
@@ -668,6 +690,10 @@ function syncSettingsUI() {
   settingSystemEl.value = settings.systemPrompt;
   settingTempEl.value = String(settings.temperature);
   settingTempValEl.textContent = Number(settings.temperature).toFixed(2).replace(/0$/, "");
+  settingTopPEl.value = String(settings.topP);
+  settingTopPValEl.textContent = Number(settings.topP).toFixed(2).replace(/0$/, "");
+  settingRepEl.value = String(settings.repetitionPenalty);
+  settingRepValEl.textContent = Number(settings.repetitionPenalty).toFixed(2).replace(/0$/, "");
   settingMaxTokEl.value = String(settings.maxTokens);
   settingMaxTokValEl.textContent = String(settings.maxTokens);
 }
@@ -692,6 +718,16 @@ settingSystemEl.addEventListener("input", () => {
 });
 settingTempEl.addEventListener("input", () => {
   settings.temperature = Number(settingTempEl.value);
+  syncSettingsUI();
+  saveSettings();
+});
+settingTopPEl.addEventListener("input", () => {
+  settings.topP = Number(settingTopPEl.value);
+  syncSettingsUI();
+  saveSettings();
+});
+settingRepEl.addEventListener("input", () => {
+  settings.repetitionPenalty = Number(settingRepEl.value);
   syncSettingsUI();
   saveSettings();
 });

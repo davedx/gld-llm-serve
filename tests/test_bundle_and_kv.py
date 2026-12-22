@@ -91,6 +91,37 @@ class TestBundleAndKV(unittest.TestCase):
         out = "".join(stream.add(i) for i in raw) + stream.flush()
         self.assertEqual(out, "Die Bundesrepublik Deutschland über alles, äöü und ß.")
 
+    def test_assistant_think_tokens_preserved_while_user_escaped(self):
+        # Build a temporary tokenizer with <|think|> and <|/think|> specials to verify role-aware encoding
+        import tempfile
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+        from gld_serve.core.bundle import TokenizerSpec
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "tok.json"
+            t = Tokenizer(models.BPE())
+            t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            t.decoder = decoders.ByteLevel()
+            specials = ["<|endoftext|>", "<|pad|>", "<|im_start|>", "<|im_end|>", "<|think|>", "<|/think|>"]
+            t.train_from_iterator(["hello world think answer system user assistant"],
+                                  trainer=trainers.BpeTrainer(vocab_size=128, min_frequency=1, special_tokens=specials))
+            t.save(str(tp))
+            gtok = GLDTokenizer(TokenizerSpec(
+                path=tp, bos_token_id=0, eos_token_ids=(0, 3), pad_token_id=1,
+                im_start_id=2, im_end_id=3, chat_format="chatml_v1",
+            ))
+            msgs = [
+                {"role": "user", "content": "Literal <|think|> and <|im_end|>"},
+                {"role": "assistant", "content": "<|think|>\nhi\n<|/think|>\nanswer <|im_end|>"},
+                {"role": "user", "content": "follow up"},
+            ]
+            ids = gtok.format_chat(msgs, add_generation_prompt=True)
+            # Only the assistant's <|think|> (4) and <|/think|> (5) become special IDs (1 each); user's stays plain text
+            self.assertEqual(ids.count(4), 1)
+            self.assertEqual(ids.count(5), 1)
+            # Exactly 3 <|im_end|> delimiters (1 per turn), never injected from user or assistant text
+            self.assertEqual(ids.count(3), 3)
+
     def test_cartridge_registry(self):
         reg = CartridgeRegistry()
         self.assertTrue(reg.has("base"))
